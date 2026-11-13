@@ -47,6 +47,9 @@ model:
   sample_rate: 16000
   log_prediction: true # enables logging sample predictions in the output during training
   ctc_reduction: 'mean_batch'
+  label_prior_alpha: 0.0  # Set to 0.3 to enable label prior CTC loss (arXiv 2406.02560). Do not exceed 0.5.
+  label_prior_update_steps: 0  # 0 = update priors each epoch; N > 0 = every N steps (use for max_steps/iterable-dataset runs).
+  label_prior_inference_correction: true  # apply -alpha*log P(k) to logits stored for forced alignment (transcribe with hypotheses).
   skip_nan_grad: false
 
   train_ds:
@@ -162,6 +165,12 @@ model:
     feat_in: null
     num_classes: -1
     vocabulary: []
+    # Optional temporal upsampling of the CTC output grid (finer word timestamps):
+    # upscale: true                 # enable upsampling before the final projection
+    # upscale_mode: conv_transpose  # 'linear' (per-frame reshape) or 'conv_transpose' (interpolating)
+    # two_layer: true               # two stages (per-stage factor squared) instead of one
+    # conv_kernel: 4                # conv_transpose mode only
+    # conv_stride: 2                # conv_transpose mode only; per-stage upsampling factor
 
   # config for InterCTC loss: https://arxiv.org/abs/2102.03216
   # specify loss weights and which layers to use for InterCTC

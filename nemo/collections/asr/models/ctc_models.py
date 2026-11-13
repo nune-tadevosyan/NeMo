@@ -82,7 +82,27 @@ class EncDecCTCModel(ASRModel, ExportableEncDecModel, ASRModuleMixin, InterCTCMi
             num_classes=self.decoder.num_classes_with_blank - 1,
             zero_infinity=True,
             reduction=self._cfg.get("ctc_reduction", "mean_batch"),
+            alpha=self._cfg.get("label_prior_alpha", 0.0),
         )
+        # Per-token occurrence counts used to update the label priors (arXiv 2406.02560).
+        # Registered as a non-persistent buffer: it follows the model to the right device
+        # (so per-step accumulation never forces a GPU->CPU sync) but is not written to
+        # checkpoints, so pre-existing checkpoints keep loading.
+        # Only allocated when label_prior_alpha > 0 so there is zero overhead otherwise.
+        if self._cfg.get("label_prior_alpha", 0.0) > 0.0:
+            self.register_buffer(
+                '_prior_counts', torch.zeros(self.decoder.num_classes_with_blank), persistent=False
+            )
+            # 0 = update priors once per training epoch (paper's schedule). A positive value
+            # updates every N optimizer steps instead — needed for step-based (max_steps /
+            # iterable-dataset) training where on_train_epoch_end may fire rarely or never;
+            # with uniform priors the alpha shift is a per-frame constant that log_softmax
+            # cancels exactly, i.e. the feature silently stays off until the first update.
+            self._prior_update_steps = int(self._cfg.get("label_prior_update_steps", 0))
+        # Whether transcribe() applies the -alpha*log P(k) correction to the logits stored in
+        # Hypothesis.y_sequence (consumed by Viterbi forced alignment). Config-gated to allow
+        # A/B testing alignment with and without the correction on the same checkpoint.
+        self._prior_inference_correction = bool(self._cfg.get("label_prior_inference_correction", True))
 
         if hasattr(self._cfg, 'spec_augment') and self._cfg.spec_augment is not None:
             self.spec_augmentation = EncDecCTCModel.from_config_dict(self._cfg.spec_augment)
@@ -378,6 +398,28 @@ class EncDecCTCModel(ASRModel, ExportableEncDecModel, ASRModuleMixin, InterCTCMi
             pin_memory=config.get('pin_memory', False),
         )
 
+    def _update_label_priors(self):
+        """Update label priors from accumulated counts (arXiv 2406.02560).
+
+        Counts are all-reduced across all GPUs so every rank uses the same global token
+        frequencies before updating the loss's log_priors buffer. The all_reduce is
+        unconditional: every rank must enter the collective even if its local counts are
+        zero, otherwise the other ranks would block forever. The update itself is skipped
+        only when the *global* count is zero.
+        """
+        counts = self._prior_counts.clone()
+        if torch.distributed.is_available() and torch.distributed.is_initialized():
+            torch.distributed.all_reduce(counts, op=torch.distributed.ReduceOp.SUM)
+        if counts.sum() > 0:
+            self.loss.update_priors(counts)
+        self._prior_counts.zero_()
+
+    def on_train_epoch_end(self):
+        super().on_train_epoch_end()
+        # When label_prior_update_steps > 0 the updates happen in training_step instead.
+        if hasattr(self, '_prior_counts') and self._prior_update_steps == 0:
+            self._update_label_priors()
+
     def setup_training_data(self, train_data_config: Optional[Union[DictConfig, Dict]]):
         """
         Sets up the training data loader via a Dict-like object.
@@ -536,7 +578,9 @@ class EncDecCTCModel(ASRModel, ExportableEncDecModel, ASRModuleMixin, InterCTCMi
         encoded = encoder_output[0]
         encoded_len = encoder_output[1]
         log_probs = self.decoder(encoder_output=encoded)
-        encoded_len = encoded_len * self.decoder.upsampling_factor
+        # Upscaling decoders emit upsampling_factor output frames per encoder frame;
+        # decoders without the attribute (e.g. external/custom classes) imply factor 1.
+        encoded_len = encoded_len * getattr(self.decoder, 'upsampling_factor', 1)
         greedy_predictions = log_probs.argmax(dim=-1, keepdim=False)
 
         return (
@@ -570,6 +614,22 @@ class EncDecCTCModel(ASRModel, ExportableEncDecModel, ASRModuleMixin, InterCTCMi
         loss_value = self.loss(
             log_probs=log_probs, targets=transcript, input_lengths=encoded_len, target_lengths=transcript_len
         )
+
+        # Accumulate soft token counts by marginalising the model's posteriorgram over time,
+        # matching the method in arXiv 2406.02560.  Padding frames are excluded via the mask.
+        if hasattr(self, '_prior_counts'):
+            # float() before exp/sum: in bf16/fp16 training the accumulated probabilities of
+            # rare tokens would be swamped by rounding, corrupting their prior estimates.
+            probs = log_probs.detach().float().exp()  # [B, T, V+1]
+            mask = (
+                torch.arange(probs.size(1), device=probs.device).unsqueeze(0) < encoded_len.unsqueeze(1)
+            ).unsqueeze(-1)  # [B, T, 1]
+            self._prior_counts += (probs * mask).sum(dim=(0, 1))
+            # Step-based prior updates (for runs where epochs are very long or never end).
+            # All DDP ranks execute training_step in lockstep, so entering the collective
+            # inside _update_label_priors here is safe.
+            if self._prior_update_steps > 0 and (self.trainer.global_step + 1) % self._prior_update_steps == 0:
+                self._update_label_priors()
 
         # Add auxiliary losses, if registered
         loss_value = self.add_auxiliary_losses(loss_value)
@@ -728,7 +788,15 @@ class EncDecCTCModel(ASRModel, ExportableEncDecModel, ASRModuleMixin, InterCTCMi
                 # cudaMallocHost()-allocated tensor to be floating
                 # around. Were that to be the case, then the pinned
                 # memory cache would always miss.
-                hypotheses[idx].y_sequence = logits_cpu[idx, : logits_len[idx]].clone()
+                logits_to_store = logits_cpu[idx, : logits_len[idx]].clone()
+                # Apply label prior correction for forced alignment (arXiv 2406.02560).
+                # The training loss applies this correction internally; mirror it here so
+                # the y_sequence used by viterbi_decoding reflects the same prior-scaled
+                # scores. No renormalisation needed — Viterbi cares only about relative
+                # per-frame scores, not absolute log-probability values.
+                if self.loss.alpha != 0.0 and self._prior_inference_correction:
+                    logits_to_store = logits_to_store - self.loss.alpha * self.loss.log_priors.float().cpu()
+                hypotheses[idx].y_sequence = logits_to_store
                 if hypotheses[idx].alignments is None:
                     hypotheses[idx].alignments = hypotheses[idx].y_sequence
             del logits_cpu

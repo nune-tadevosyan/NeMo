@@ -421,7 +421,19 @@ class ConvASRDecoder(NeuralModule, Exportable, adapter_mixins.AdapterModuleMixin
     def output_types(self):
         return OrderedDict({"logprobs": NeuralType(('B', 'T', 'D'), LogprobsType())})
 
-    def __init__(self, feat_in, num_classes, init_mode="xavier_uniform", vocabulary=None, add_blank=True, upscale = False, two_layer=True):
+    def __init__(
+        self,
+        feat_in,
+        num_classes,
+        init_mode="xavier_uniform",
+        vocabulary=None,
+        add_blank=True,
+        upscale=False,
+        two_layer=True,
+        upscale_mode="linear",
+        conv_kernel=4,
+        conv_stride=2,
+    ):
         super().__init__()
 
         if vocabulary is None and num_classes < 0:
@@ -445,13 +457,48 @@ class ConvASRDecoder(NeuralModule, Exportable, adapter_mixins.AdapterModuleMixin
         self.decoder_layers = torch.nn.Sequential(
             torch.nn.Conv1d(self._feat_in, self._num_classes, kernel_size=1, bias=True)
         )
+        # Temporal upsampling of the encoder output before the final projection, so the CTC
+        # grid is finer than the encoder stride (better word-timestamp resolution).
+        # Two implementations, selected by upscale_mode:
+        #   "linear"         each stage doubles T via a Linear(feat -> 2*feat) + reshape.
+        #                    Stage factor is fixed at 2; two_layer=True gives 4x total.
+        #   "conv_transpose" each stage is a ConvTranspose1d(feat, feat, conv_kernel,
+        #                    stride=conv_stride, padding=(conv_kernel - conv_stride)//2),
+        #                    giving conv_stride x upsampling, followed by a smoothing
+        #                    Conv1d(feat, feat, 3, padding=1). Unlike the per-frame linear
+        #                    reshape, the transposed conv interpolates across neighbouring
+        #                    frames and the smoothing conv removes stage artifacts.
+        #                    Parameter names (up1/smooth1, up2/smooth2) match the earlier
+        #                    conv-upscale checkpoints, so those remain loadable.
+        # Neither mode uses an activation between stages (both are linear interpolators).
         if upscale:
-            self.upscaler_linear_1 = torch.nn.Linear(self._feat_in, 2 * self._feat_in)
-            if two_layer:
-                self.upscaler_linear_2 = torch.nn.Linear(self._feat_in, 2 * self._feat_in)
-      
-        self.upscale =upscale
-        self.two_layer =two_layer
+            if upscale_mode == "linear":
+                self.upscaler_linear_1 = torch.nn.Linear(self._feat_in, 2 * self._feat_in)
+                if two_layer:
+                    self.upscaler_linear_2 = torch.nn.Linear(self._feat_in, 2 * self._feat_in)
+            elif upscale_mode == "conv_transpose":
+                if (conv_kernel - conv_stride) % 2 != 0:
+                    raise ValueError(
+                        f"conv_kernel - conv_stride must be even for exact {conv_stride}x upsampling; "
+                        f"got conv_kernel={conv_kernel}, conv_stride={conv_stride}"
+                    )
+                conv_padding = (conv_kernel - conv_stride) // 2
+                self.up1 = torch.nn.ConvTranspose1d(
+                    self._feat_in, self._feat_in, kernel_size=conv_kernel, stride=conv_stride, padding=conv_padding
+                )
+                self.smooth1 = torch.nn.Conv1d(self._feat_in, self._feat_in, kernel_size=3, padding=1)
+                if two_layer:
+                    self.up2 = torch.nn.ConvTranspose1d(
+                        self._feat_in, self._feat_in, kernel_size=conv_kernel, stride=conv_stride, padding=conv_padding
+                    )
+                    self.smooth2 = torch.nn.Conv1d(self._feat_in, self._feat_in, kernel_size=3, padding=1)
+            else:
+                raise ValueError(f"Unknown upscale_mode: {upscale_mode!r} (expected 'linear' or 'conv_transpose')")
+
+        self.upscale = upscale
+        self.two_layer = two_layer
+        self.upscale_mode = upscale_mode
+        self.conv_stride = conv_stride
         self.apply(lambda x: init_weights(x, mode=init_mode))
 
         accepted_adapters = [adapter_utils.LINEAR_ADAPTER_CLASSPATH]
@@ -469,13 +516,23 @@ class ConvASRDecoder(NeuralModule, Exportable, adapter_mixins.AdapterModuleMixin
             encoder_output = encoder_output.transpose(1, 2)  # [B, C, T]
 
         if self.upscale:
-            x = encoder_output.transpose(1, 2)
-            x = self.upscaler_linear_1(x)  # [B, T, 2*feat_in]
-            x = x.view(x.size(0), x.size(1), 2, self._feat_in).view(x.size(0), 2 * x.size(1), self._feat_in)  # [B, 2*T, feat_in]
-            if self.two_layer:
-                x = self.upscaler_linear_2(x)  # [B, 2*T, 2*feat_in]
-                x = x.view(x.size(0), x.size(1), 2, self._feat_in).view(x.size(0), 2 * x.size(1), self._feat_in)  # [B, 4*T, feat_in]
-            encoder_output = x.transpose(1, 2)
+            if self.upscale_mode == "linear":
+                x = encoder_output.transpose(1, 2)
+                x = self.upscaler_linear_1(x)  # [B, T, 2*feat_in]
+                x = x.view(x.size(0), x.size(1), 2, self._feat_in).view(
+                    x.size(0), 2 * x.size(1), self._feat_in
+                )  # [B, 2*T, feat_in]
+                if self.two_layer:
+                    x = self.upscaler_linear_2(x)  # [B, 2*T, 2*feat_in]
+                    x = x.view(x.size(0), x.size(1), 2, self._feat_in).view(
+                        x.size(0), 2 * x.size(1), self._feat_in
+                    )  # [B, 4*T, feat_in]
+                encoder_output = x.transpose(1, 2)
+            else:  # conv_transpose, operates directly on [B, C, T]
+                x = self.smooth1(self.up1(encoder_output))  # [B, C, conv_stride*T]
+                if self.two_layer:
+                    x = self.smooth2(self.up2(x))  # [B, C, conv_stride^2*T]
+                encoder_output = x
         if self.temperature != 1.0:
             return torch.nn.functional.log_softmax(
                 self.decoder_layers(encoder_output).transpose(1, 2) / self.temperature, dim=-1
@@ -516,7 +573,8 @@ class ConvASRDecoder(NeuralModule, Exportable, adapter_mixins.AdapterModuleMixin
     def upsampling_factor(self) -> int:
         if not self.upscale:
             return 1
-        return 4 if self.two_layer else 2
+        stage = 2 if self.upscale_mode == "linear" else self.conv_stride
+        return stage * stage if self.two_layer else stage
 
     @property
     def vocabulary(self):
